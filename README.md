@@ -1,27 +1,28 @@
-
 # Threads Scheduler
 
 A personal web application for bulk scheduling and publishing posts on Threads.
 
-## Features
+## Current status
 
-- Bulk post scheduling through CSV files
-- Support for text posts and images
-- Preserve line breaks and paragraphs
-- Multi-part Threads posts (post chains)
-- Scheduled publishing every 10 minutes
-- Queue management: edit, reschedule and delete posts
-- Publishing history and error logs
-- Retry failed posts
+Initial frontend scaffold. CSV preview is implemented locally; database integration, secure Threads authorization, image upload and scheduled publishing are still to be connected.
+
+## Planned features
+
+- CSV bulk import, including quoted multiline text cells
+- Text posts and single-image posts
+- Multi-part Threads chains
+- IST scheduling with a 10-minute publishing cycle
+- Queue management and publishing history
+- Retry failed posts and prevent duplicate publishing
 - Manual image storage cleanup
 
-## Technology
+## Stack
 
-- React – Frontend
-- Vercel – Application hosting
-- Supabase – Database, image storage and scheduled tasks
-- Threads API – Post publishing
+- React + Vite
+- Vercel hosting
+- Supabase database, storage and scheduled backend
+- Threads API
 
-## Status
+## Development
 
-Under development.
+Install dependencies with `npm install`, then run `npm run dev`.
