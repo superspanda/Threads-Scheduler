@@ -26,3 +26,4 @@ Initial frontend scaffold. CSV preview is implemented locally; database integrat
 ## Development
 
 Install dependencies with `npm install`, then run `npm run dev`.
+Uploaded the files
