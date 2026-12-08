@@ -11,6 +11,111 @@ const nav = [
   ["Settings", "⚙"]
 ];
 
+const REQUIRED_COLUMNS = [
+  "thread_id",
+  "part",
+  "scheduled_at",
+  "text",
+  "image"
+];
+
+function parseScheduledDate(value) {
+  if (!value) return null;
+
+  const trimmed = value.trim();
+
+  // Treat dates without a timezone as India Standard Time.
+  const hasTimezone = /(?:Z|[+-]\d{2}:\d{2})$/i.test(trimmed);
+  const normalized = trimmed.includes("T")
+    ? trimmed
+    : trimmed.replace(" ", "T");
+
+  const dateString = hasTimezone
+    ? normalized
+    : `${normalized}+05:30`;
+
+  const date = new Date(dateString);
+
+  return Number.isNaN(date.getTime()) ? null : date.toISOString();
+}
+
+function validateRows(rows, images) {
+  const errors = [];
+  const imageMap = new Map();
+
+  images.forEach(file => {
+    if (imageMap.has(file.name)) {
+      errors.push(`Duplicate image filename: ${file.name}`);
+    }
+    imageMap.set(file.name, file);
+  });
+
+  const groups = new Map();
+
+  rows.forEach(row => {
+    if (!row.text.trim()) {
+      errors.push(`Row ${row._row + 1}: text is empty.`);
+    }
+
+    if (!Number.isInteger(row.part) || row.part < 1) {
+      errors.push(`Row ${row._row + 1}: part must be a positive integer.`);
+    }
+
+    if (!row.thread_id && row.part !== 1) {
+      errors.push(`Row ${row._row + 1}: standalone posts must have part 1.`);
+    }
+
+    if (row.scheduled_at && !parseScheduledDate(row.scheduled_at)) {
+      errors.push(`Row ${row._row + 1}: invalid scheduled_at date.`);
+    }
+
+    if (!row.thread_id && !row.scheduled_at) {
+      errors.push(`Row ${row._row + 1}: standalone posts need a scheduled_at date.`);
+    }
+
+    if (row.thread_id) {
+      if (!groups.has(row.thread_id)) {
+        groups.set(row.thread_id, []);
+      }
+      groups.get(row.thread_id).push(row);
+    }
+
+    if (row.image && !imageMap.has(row.image)) {
+      errors.push(`Row ${row._row + 1}: image "${row.image}" was not selected.`);
+    }
+  });
+
+  groups.forEach((parts, threadId) => {
+    const sorted = [...parts].sort((a, b) => a.part - b.part);
+    const partNumbers = sorted.map(row => row.part);
+
+    if (new Set(partNumbers).size !== partNumbers.length) {
+      errors.push(`Chain "${threadId}" contains duplicate part numbers.`);
+    }
+
+    if (!partNumbers.includes(1)) {
+      errors.push(`Chain "${threadId}" is missing part 1.`);
+    }
+
+    sorted.forEach((row, index) => {
+      if (row.part !== index + 1) {
+        errors.push(`Chain "${threadId}" must have consecutive parts starting at 1.`);
+      }
+    });
+
+    const firstPart = sorted.find(row => row.part === 1);
+
+    if (firstPart && !firstPart.scheduled_at) {
+      errors.push(`Chain "${threadId}": part 1 needs a scheduled_at date.`);
+    }
+  });
+
+  return {
+    errors: [...new Set(errors)],
+    imageMap
+  };
+}
+
 function App() {
   const [user, setUser] = useState(null);
   const [authLoading, setAuthLoading] = useState(true);
@@ -28,6 +133,8 @@ function App() {
   const [fileName, setFileName] = useState("");
   const [images, setImages] = useState([]);
   const [notice, setNotice] = useState("");
+  const [importLoading, setImportLoading] = useState(false);
+  const [csvErrors, setCsvErrors] = useState([]);
 
   useEffect(() => {
     supabase.auth.getSession().then(({ data, error }) => {
@@ -45,28 +152,30 @@ function App() {
     return () => listener.subscription.unsubscribe();
   }, []);
 
+  async function loadPosts() {
+    if (!user) return;
+
+    setDataLoading(true);
+    setDataError("");
+
+    const { data, error } = await supabase
+      .from("posts")
+      .select("*")
+      .order("scheduled_at", { ascending: true });
+
+    if (error) {
+      setDataError(error.message);
+    } else {
+      setPosts(data || []);
+    }
+
+    setDataLoading(false);
+  }
+
   useEffect(() => {
     if (!user) {
       setPosts([]);
       return;
-    }
-
-    async function loadPosts() {
-      setDataLoading(true);
-      setDataError("");
-
-      const { data, error } = await supabase
-        .from("posts")
-        .select("*")
-        .order("scheduled_at", { ascending: true });
-
-      if (error) {
-        setDataError(error.message);
-      } else {
-        setPosts(data || []);
-      }
-
-      setDataLoading(false);
     }
 
     loadPosts();
@@ -95,6 +204,7 @@ function App() {
   const scheduled = posts.filter(p => p.status === "scheduled");
   const published = posts.filter(p => p.status === "published");
   const failed = posts.filter(p => p.status === "failed");
+
   const chains = useMemo(
     () => new Set(rows.map(r => r.thread_id).filter(Boolean)).size,
     [rows]
@@ -104,12 +214,37 @@ function App() {
     if (!file) return;
 
     setFileName(file.name);
+    setRows([]);
+    setCsvErrors([]);
     setNotice("");
+    setImages([]);
 
     Papa.parse(file, {
       header: true,
       skipEmptyLines: "greedy",
       complete: result => {
+        const fields = (result.meta.fields || []).map(field =>
+          field.replace(/^\uFEFF/, "").trim()
+        );
+
+        const missingColumns = REQUIRED_COLUMNS.filter(
+          column => !fields.includes(column)
+        );
+
+        if (missingColumns.length) {
+          setCsvErrors([
+            `Missing CSV columns: ${missingColumns.join(", ")}`
+          ]);
+          setNotice("The CSV format is incorrect.");
+          return;
+        }
+
+        if (result.errors.length) {
+          setCsvErrors(
+            result.errors.map(error => `CSV error: ${error.message}`)
+          );
+        }
+
         const data = result.data.map((r, i) => ({
           thread_id: (r.thread_id || "").trim(),
           part: Number(r.part || 1),
@@ -119,22 +254,13 @@ function App() {
           _row: i + 1
         }));
 
-        const errors = [];
-
-        data.forEach((r, i) => {
-          if (!r.text.trim()) errors.push(`Row ${i + 2}: text is empty.`);
-          if (!Number.isInteger(r.part) || r.part < 1)
-            errors.push(`Row ${i + 2}: part must be a positive number.`);
-          if (r.thread_id && !r.scheduled_at && r.part === 1)
-            errors.push(`Row ${i + 2}: the first part of a chain needs scheduled_at.`);
-        });
-
         setRows(data);
-        setNotice(
-          errors.length
-            ? errors.slice(0, 5).join(" ")
-            : `${data.length} rows loaded. Review the preview below.`
-        );
+
+        if (!data.length) {
+          setNotice("The CSV contains no posts.");
+        } else if (!result.errors.length) {
+          setNotice(`${data.length} rows loaded. Select the required images and review the preview.`);
+        }
       },
       error: err => setNotice(`Could not read CSV: ${err.message}`)
     });
@@ -143,21 +269,110 @@ function App() {
   function handleImages(fileList) {
     const selected = Array.from(fileList || []);
     setImages(selected);
-    if (selected.length)
+
+    if (selected.length) {
       setNotice(`${selected.length} image file(s) selected.`);
+    }
   }
 
   const grouped = useMemo(() => {
     const map = new Map();
 
-    rows.forEach(r => {
-      const key = r.thread_id || `single-${r._row}`;
+    rows.forEach(row => {
+      const key = row.thread_id || `single-${row._row}`;
       if (!map.has(key)) map.set(key, []);
-      map.get(key).push(r);
+      map.get(key).push(row);
     });
 
     return Array.from(map.entries());
   }, [rows]);
+
+  async function handleImport() {
+    if (!rows.length || !user) return;
+
+    setNotice("");
+    setCsvErrors([]);
+
+    const { errors, imageMap } = validateRows(rows, images);
+
+    if (errors.length) {
+      setCsvErrors(errors);
+      setNotice("Please fix the errors before importing.");
+      return;
+    }
+
+    const batchId = crypto.randomUUID();
+    const uploadedPaths = [];
+    const imagePaths = new Map();
+
+    setImportLoading(true);
+
+    try {
+      // Upload only images actually referenced in the CSV.
+      const referencedImages = [...new Set(
+        rows.map(row => row.image).filter(Boolean)
+      )];
+
+      for (const filename of referencedImages) {
+        const file = imageMap.get(filename);
+        const path = `${user.id}/${batchId}/${filename}`;
+
+        const { error } = await supabase.storage
+          .from("post-images")
+          .upload(path, file, {
+            upsert: false,
+            contentType: file.type
+          });
+
+        if (error) {
+          throw new Error(`Image upload failed for "${filename}": ${error.message}`);
+        }
+
+        uploadedPaths.push(path);
+        imagePaths.set(filename, path);
+      }
+
+      const records = rows.map(row => ({
+        user_id: user.id,
+        batch_id: batchId,
+        thread_id: row.thread_id || null,
+        part: row.part,
+        text: row.text,
+        image_path: row.image ? imagePaths.get(row.image) : null,
+        scheduled_at: row.scheduled_at
+          ? parseScheduledDate(row.scheduled_at)
+          : null,
+        status: "scheduled"
+      }));
+
+      const { error } = await supabase
+        .from("posts")
+        .insert(records);
+
+      if (error) {
+        throw new Error(`Database import failed: ${error.message}`);
+      }
+
+      setNotice(`Success! ${records.length} post part(s) imported.`);
+      setRows([]);
+      setImages([]);
+      setFileName("");
+      setCsvErrors([]);
+
+      await loadPosts();
+    } catch (error) {
+      // Remove uploaded files if the batch could not be saved.
+      if (uploadedPaths.length) {
+        await supabase.storage
+          .from("post-images")
+          .remove(uploadedPaths);
+      }
+
+      setNotice(`Import failed: ${error.message}`);
+    } finally {
+      setImportLoading(false);
+    }
+  }
 
   if (authLoading) {
     return <div className="shell"><main className="main">Checking login...</main></div>;
@@ -260,7 +475,7 @@ function App() {
               <div className="welcome-icon">✳</div>
               <div>
                 <h2>Your database is connected</h2>
-                <p>Your dashboard is now reading posts from Supabase. CSV saving and publishing will be added next.</p>
+                <p>Your dashboard is reading posts from Supabase. You can now import CSV batches and their images.</p>
                 <button className="text-button" onClick={() => setPage("Import posts")}>Import posts <span>→</span></button>
               </div>
             </div>
@@ -273,13 +488,16 @@ function App() {
               <div>
                 <p className="eyebrow">BULK IMPORT</p>
                 <h1>Import posts</h1>
-                <p className="subheading">Upload a CSV batch and review its contents.</p>
+                <p className="subheading">Upload a CSV batch and save it to your publishing queue.</p>
               </div>
             </div>
 
             <div className="panel import-panel">
               <h2>1. Choose your CSV file</h2>
-              <p className="muted">Required columns: <code>thread_id, part, scheduled_at, text, image</code>. Quoted CSV cells can contain line breaks.</p>
+              <p className="muted">
+                Required columns: <code>thread_id, part, scheduled_at, text, image</code>.
+                Quoted CSV cells can contain line breaks. Dates without a timezone are treated as IST.
+              </p>
               <label className="dropzone">
                 <input type="file" accept=".csv,text/csv" onChange={e => parseCsv(e.target.files?.[0])} />
                 <span className="upload-icon">↑</span>
@@ -290,15 +508,38 @@ function App() {
 
               <div className="rule"></div>
               <h2>2. Choose image files</h2>
-              <p className="muted">Image upload will be connected in a later step.</p>
+              <p className="muted">Select the image files referenced in the CSV. Filenames must match exactly.</p>
               <label className="file-picker">
                 <input type="file" accept="image/*" multiple onChange={e => handleImages(e.target.files)} />
                 <span>＋ Choose images</span>
               </label>
               {images.length > 0 && <p className="file-note">{images.length} image(s) selected</p>}
+
+              {rows.length > 0 && (
+                <button
+                  className="primary"
+                  onClick={handleImport}
+                  disabled={importLoading || csvErrors.length > 0}
+                  style={{ marginTop: 20 }}
+                >
+                  {importLoading ? "Importing..." : `Import ${rows.length} post part(s)`}
+                </button>
+              )}
             </div>
 
             {notice && <div className="notice">{notice}</div>}
+
+            {csvErrors.length > 0 && (
+              <div className="notice" style={{ color: "crimson" }}>
+                <strong>Problems to fix:</strong>
+                <ul>
+                  {csvErrors.slice(0, 15).map((error, index) => (
+                    <li key={index}>{error}</li>
+                  ))}
+                </ul>
+                {csvErrors.length > 15 && <p>And {csvErrors.length - 15} more error(s).</p>}
+              </div>
+            )}
 
             {rows.length > 0 && (
               <div className="panel preview-panel">
@@ -307,7 +548,7 @@ function App() {
                     <h2>CSV preview</h2>
                     <p className="muted">{rows.length} post parts across {grouped.length} entries · {chains} chains</p>
                   </div>
-                  <span className="preview-status">PREVIEW ONLY</span>
+                  <span className="preview-status">READY TO REVIEW</span>
                 </div>
 
                 <div className="table-wrap">
@@ -316,19 +557,19 @@ function App() {
                       <tr><th>CHAIN / POST</th><th>PART</th><th>SCHEDULED AT</th><th>TEXT</th><th>IMAGE</th></tr>
                     </thead>
                     <tbody>
-                      {rows.map(r => (
-                        <tr key={r._row}>
-                          <td>{r.thread_id || "Standalone"}</td>
-                          <td>{r.part}</td>
-                          <td>{r.scheduled_at || (r.thread_id ? "After previous part" : "Not set")}</td>
-                          <td className="post-text">{r.text}</td>
-                          <td>{r.image || "—"}</td>
+                      {rows.map(row => (
+                        <tr key={row._row}>
+                          <td>{row.thread_id || "Standalone"}</td>
+                          <td>{row.part}</td>
+                          <td>{row.scheduled_at || (row.thread_id ? "After previous part" : "Not set")}</td>
+                          <td className="post-text">{row.text}</td>
+                          <td>{row.image || "—"}</td>
                         </tr>
                       ))}
                     </tbody>
                   </table>
                 </div>
-                <p className="muted small">Preview only. Database import will be enabled next.</p>
+                <p className="muted small">Check the preview before importing. Importing does not publish posts immediately.</p>
               </div>
             )}
           </section>
@@ -383,7 +624,7 @@ function PostList({ posts, loading }) {
               <td>{post.part}</td>
               <td className="post-text">{post.text}</td>
               <td>{post.status}</td>
-              <td>{post.scheduled_at ? new Date(post.scheduled_at).toLocaleString("en-IN") : "—"}</td>
+              <td>{post.scheduled_at ? new Date(post.scheduled_at).toLocaleString("en-IN") : "After previous part"}</td>
             </tr>
           ))}
         </tbody>
