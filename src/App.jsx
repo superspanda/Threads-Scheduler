@@ -122,8 +122,8 @@ function App() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [loginError, setLoginError] = useState("");
-  const [loginLoading, setLoginLoading] = useState(false);
-
+  const [threadsLoading, setThreadsLoading] = useState(false);
+const [threadsMessage, setThreadsMessage] = useState("");
   const [page, setPage] = useState("Overview");
   const [posts, setPosts] = useState([]);
   const [dataLoading, setDataLoading] = useState(false);
@@ -200,7 +200,29 @@ function App() {
     const { error } = await supabase.auth.signOut();
     if (error) setDataError(error.message);
   }
+async function connectThreads() {
+  setThreadsLoading(true);
+  setThreadsMessage("");
 
+  const { data, error } = await supabase.functions.invoke(
+    "threads-oauth-start",
+    { body: {} }
+  );
+
+  setThreadsLoading(false);
+
+  if (error) {
+    setThreadsMessage(`Error: ${error.message}`);
+    return;
+  }
+
+  if (!data?.authorization_url) {
+    setThreadsMessage("Could not generate the authorization link.");
+    return;
+  }
+
+  window.location.href = data.authorization_url;
+}
   const scheduled = posts.filter(p => p.status === "scheduled");
   const published = posts.filter(p => p.status === "published");
   const failed = posts.filter(p => p.status === "failed");
@@ -596,7 +618,20 @@ function App() {
             </div>
             <div className="panel settings-list">
               <Setting name="Supabase" desc="Database and authentication" state="Connected" />
-              <Setting name="Threads API" desc="Account authorization and publishing" state="Not connected" />
+              <div className="setting-row">
+  <div>
+    <strong>Threads API</strong>
+    <p>Account authorization and publishing</p>
+  </div>
+  <button
+    className="primary"
+    onClick={connectThreads}
+    disabled={threadsLoading}
+  >
+    {threadsLoading ? "Connecting..." : "Connect Threads"}
+  </button>
+</div>
+{threadsMessage && <p className="notice">{threadsMessage}</p>}
               <Setting name="Timezone" desc="India Standard Time" state="Asia/Kolkata" />
             </div>
           </section>
